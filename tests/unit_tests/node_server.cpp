@@ -2881,6 +2881,329 @@ TEST(cryptonote_protocol_handler, public_sync_below_hidden_height_restarts_bulk_
   EXPECT_FALSE(core.safe_sync);
 }
 
+namespace
+{
+  struct early_block_test_core : test_core
+  {
+    std::vector<crypto::hash> chain{crypto::hash{1}};
+    std::unordered_map<crypto::hash, uint64_t> early_blocks;
+    crypto::hash invalid_block{};
+    size_t handled_blocks = 0;
+    std::function<void()> on_block;
+    uint64_t target_height = 0;
+    size_t span_size = BLOCKS_SYNCHRONIZING_DEFAULT_COUNT;
+
+    uint64_t get_target_blockchain_height() const { return target_height; }
+    void set_target_blockchain_height(uint64_t height) { target_height = height; }
+    size_t get_block_sync_size(uint64_t, const uint64_t = 0) const { return span_size; }
+    bool have_block(const crypto::hash& id, int* where = nullptr) const
+    {
+      if (where)
+        *where = HAVE_BLOCK_MAIN_CHAIN;
+      return std::find(chain.begin(), chain.end(), id) != chain.end();
+    }
+    bool have_block_unlocked(const crypto::hash& id, int* where = nullptr) const { return have_block(id, where); }
+    crypto::hash get_block_id_by_height(uint64_t height) const { return height < chain.size() ? chain[height] : crypto::null_hash; }
+    bool get_short_chain_history(std::list<crypto::hash>& ids, uint64_t& height) const
+    {
+      ids.assign(chain.rbegin(), chain.rend());
+      height = chain.size();
+      return true;
+    }
+    uint64_t prevalidate_block_hashes(uint64_t, const std::vector<crypto::hash>& hashes, const std::vector<uint64_t>&) { return hashes.size(); }
+    bool handle_incoming_block(const cryptonote::blobdata& blob, const cryptonote::block*, cryptonote::block_verification_context& bvc, cryptonote::pool_supplement&, bool = true)
+    {
+      ++handled_blocks;
+      if (on_block)
+        std::exchange(on_block, nullptr)();
+      cryptonote::block b;
+      crypto::hash id;
+      EXPECT_TRUE(cryptonote::parse_and_validate_block_from_blob(blob, b, id));
+      const auto early = early_blocks.find(id);
+      bvc.m_retry_time = early == early_blocks.end() ? 0 : early->second;
+      bvc.m_verifivation_failed = bvc.m_retry_time || id == invalid_block;
+      bvc.m_added_to_main_chain = !bvc.m_verifivation_failed;
+      if (bvc.m_added_to_main_chain)
+        chain.push_back(id);
+      current_height = chain.size();
+      return true;
+    }
+    bool handle_single_incoming_block(const cryptonote::blobdata& blob, const cryptonote::block* block, cryptonote::block_verification_context& bvc, cryptonote::pool_supplement& txs, bool = true)
+    {
+      return handle_incoming_block(blob, block, bvc, txs);
+    }
+  };
+
+  struct early_block_test_endpoint : tx_relay_test_endpoint
+  {
+    unsigned fail_score = 0;
+
+    bool add_host_fail(const epee::net_utils::network_address&, unsigned score) override
+    {
+      fail_score += score;
+      return true;
+    }
+  };
+
+  class early_block_test : public testing::Test
+  {
+  protected:
+    using context_type = cryptonote::cryptonote_connection_context;
+    early_block_test_core core;
+    early_block_test_endpoint endpoint;
+    using protocol_type = cryptonote::t_cryptonote_protocol_handler<early_block_test_core>;
+    std::unique_ptr<protocol_type> protocol;
+    context_type peer, other_peer;
+    std::vector<crypto::hash> ids = core.chain;
+    std::map<crypto::hash, cryptonote::block_complete_entry> blocks;
+
+    void start(bool synchronized)
+    {
+      protocol = std::make_unique<protocol_type>(core, &endpoint, synchronized);
+      ASSERT_TRUE(protocol->init(make_regtest_options(".")));
+    }
+
+    void SetUp() override
+    {
+      start(true);
+      set_test_address(peer, crypto::rand<boost::uuids::uuid>(), MAKE_IPV4_ADDRESS(203, 0, 113, 1));
+      set_test_address(other_peer, crypto::rand<boost::uuids::uuid>(), MAKE_IPV4_ADDRESS(203, 0, 113, 2));
+      peer.set_state_normal();
+      other_peer.set_state_normal();
+      endpoint.connections = {{&peer, P2P_SUPPORT_FLAGS}, {&other_peer, P2P_SUPPORT_FLAGS}};
+
+      for (uint64_t height = 1; height <= 4; ++height)
+      {
+        cryptonote::block b{};
+        b.major_version = 1;
+        b.prev_id = ids.back();
+        b.miner_tx.version = 1;
+        b.miner_tx.vin.push_back(cryptonote::txin_gen{height});
+        ids.push_back(cryptonote::get_block_hash(b));
+        blocks[ids.back()].block = cryptonote::block_to_blob(b);
+      }
+    }
+
+    template<class Command>
+    void notify(typename Command::request& request, context_type& context)
+    {
+      epee::byte_slice payload;
+      EXPECT_TRUE(epee::serialization::store_t_to_binary(request, payload));
+      epee::byte_stream output;
+      bool handled = false;
+      protocol->handle_invoke_map(true, Command::ID, {payload.data(), payload.size()}, output, context, handled);
+    }
+
+    int last_request() const { return endpoint.notifications.empty() ? 0 : endpoint.notifications.back().command; }
+
+    void relay(const crypto::hash& id, context_type& context)
+    {
+      cryptonote::NOTIFY_NEW_FLUFFY_BLOCK::request request{};
+      request.b = blocks[id];
+      notify<cryptonote::NOTIFY_NEW_FLUFFY_BLOCK>(request, context);
+    }
+
+    void start_sync(context_type& context)
+    {
+      cryptonote::CORE_SYNC_DATA data{};
+      data.current_height = ids.size();
+      data.top_id = ids.back();
+      ASSERT_TRUE(protocol->process_payload_sync_data(data, context, false));
+      ASSERT_TRUE(protocol->on_callback(context));
+      ASSERT_EQ(last_request(), int{cryptonote::NOTIFY_REQUEST_CHAIN::ID});
+    }
+
+    void send_chain(context_type& context)
+    {
+      cryptonote::NOTIFY_RESPONSE_CHAIN_ENTRY::request request{};
+      request.total_height = ids.size();
+      request.m_block_ids = ids;
+      notify<cryptonote::NOTIFY_RESPONSE_CHAIN_ENTRY>(request, context);
+    }
+
+    void send_blocks(context_type& context)
+    {
+      cryptonote::NOTIFY_RESPONSE_GET_OBJECTS::request request{};
+      request.current_blockchain_height = ids.size();
+      for (const auto& id : ids)
+        if (context.m_requested_objects.count(id))
+          request.blocks.push_back(blocks[id]);
+      ASSERT_FALSE(request.blocks.empty());
+      notify<cryptonote::NOTIFY_RESPONSE_GET_OBJECTS>(request, context);
+    }
+
+    void check_not_dropped()
+    {
+      EXPECT_EQ(endpoint.dropped, 0u);
+      EXPECT_EQ(endpoint.fail_score, 0u);
+    }
+  };
+}
+
+TEST_F(early_block_test, relayed_block_is_ignored_until_retry_time)
+{
+  core.early_blocks[ids[1]] = time(NULL) + 1000;
+  relay(ids[1], peer);
+  relay(ids[1], peer);
+  relay(ids[1], other_peer);
+  ASSERT_TRUE(protocol->on_idle());
+  EXPECT_EQ(core.handled_blocks, 1u);
+  EXPECT_EQ(peer.m_state, context_type::state_normal);
+  EXPECT_TRUE(endpoint.notifications.empty());
+  check_not_dropped();
+}
+
+TEST_F(early_block_test, relayed_block_is_requested_again_at_retry_time)
+{
+  core.early_blocks[ids[1]] = time(NULL);
+  relay(ids[1], peer);
+  EXPECT_TRUE(endpoint.notifications.empty());
+  ASSERT_TRUE(protocol->on_idle());
+  ASSERT_EQ(endpoint.notifications.size(), 1u);
+  EXPECT_EQ(endpoint.notifications.back().peer, peer.m_connection_id);
+  const auto request = endpoint.notifications.back().get<cryptonote::NOTIFY_REQUEST_FLUFFY_MISSING_TX>();
+  EXPECT_EQ(request.block_hash, ids[1]);
+  EXPECT_TRUE(request.missing_tx_indices.empty());
+
+  core.early_blocks.clear();
+  relay(ids[1], peer);
+  EXPECT_TRUE(core.have_block(ids[1]));
+  check_not_dropped();
+}
+
+TEST_F(early_block_test, last_peer_which_offered_block_is_asked)
+{
+  core.early_blocks[ids[1]] = time(NULL) + 2;
+  relay(ids[1], peer);
+  relay(ids[1], other_peer);
+  EXPECT_EQ(core.handled_blocks, 1u);
+  std::this_thread::sleep_for(std::chrono::seconds(2));
+  ASSERT_TRUE(protocol->on_idle());
+  ASSERT_EQ(last_request(), int{cryptonote::NOTIFY_REQUEST_FLUFFY_MISSING_TX::ID});
+  EXPECT_EQ(endpoint.notifications.back().peer, other_peer.m_connection_id);
+}
+
+TEST_F(early_block_test, peer_with_more_blocks_is_synced_at_retry_time)
+{
+  core.early_blocks[ids[1]] = time(NULL);
+  relay(ids[1], peer);
+  peer.m_remote_blockchain_height = 3;
+  ASSERT_TRUE(protocol->on_idle());
+  ASSERT_TRUE(protocol->on_callback(peer));
+  EXPECT_EQ(last_request(), int{cryptonote::NOTIFY_REQUEST_CHAIN::ID});
+  check_not_dropped();
+}
+
+TEST_F(early_block_test, unsynchronized_node_syncs_at_retry_time)
+{
+  start(false);
+  core.early_blocks[ids[1]] = time(NULL);
+  start_sync(peer);
+  send_chain(peer);
+  send_blocks(peer);
+  peer.set_state_normal();
+  peer.m_last_request_time = boost::posix_time::not_a_date_time;
+  peer.m_remote_blockchain_height = 2;
+  endpoint.notifications.clear();
+  ASSERT_TRUE(protocol->on_idle());
+  ASSERT_TRUE(protocol->on_callback(peer));
+  EXPECT_EQ(last_request(), int{cryptonote::NOTIFY_REQUEST_CHAIN::ID});
+  check_not_dropped();
+}
+
+TEST_F(early_block_test, synced_block_is_not_requested_until_retry_time)
+{
+  core.early_blocks[ids[2]] = time(NULL) + 1000;
+  start_sync(peer);
+  send_chain(peer);
+  send_blocks(peer);
+  EXPECT_TRUE(core.have_block(ids[1]));
+  ASSERT_EQ(last_request(), int{cryptonote::NOTIFY_REQUEST_CHAIN::ID});
+  send_chain(peer);
+  EXPECT_EQ(peer.m_state, context_type::state_normal);
+
+  start_sync(other_peer);
+  send_chain(other_peer);
+  EXPECT_EQ(other_peer.m_state, context_type::state_normal);
+  EXPECT_EQ(last_request(), int{cryptonote::NOTIFY_REQUEST_CHAIN::ID});
+  EXPECT_EQ(core.handled_blocks, 2u);
+  check_not_dropped();
+}
+
+TEST_F(early_block_test, synced_block_is_requested_again_at_retry_time)
+{
+  core.early_blocks[ids[1]] = time(NULL);
+  start_sync(peer);
+  send_chain(peer);
+  send_blocks(peer);
+  core.early_blocks.clear();
+  send_chain(peer);
+  send_blocks(peer);
+  EXPECT_EQ(core.chain, ids);
+  check_not_dropped();
+}
+
+TEST_F(early_block_test, spans_after_early_block_are_removed)
+{
+  core.early_blocks[ids[1]] = time(NULL) + 1000;
+  core.span_size = 1;
+  start_sync(peer);
+  send_chain(peer);
+  start_sync(other_peer);
+  send_chain(other_peer);
+  send_blocks(other_peer);
+  send_blocks(peer);
+  ASSERT_EQ(last_request(), int{cryptonote::NOTIFY_REQUEST_CHAIN::ID});
+  ASSERT_NE(protocol->get_block_queue().get_usage().filled_spans, 0u);
+  send_chain(peer);
+  EXPECT_EQ(peer.m_state, context_type::state_normal);
+
+  send_blocks(other_peer);
+  ASSERT_EQ(last_request(), int{cryptonote::NOTIFY_REQUEST_CHAIN::ID});
+  send_chain(other_peer);
+  EXPECT_EQ(other_peer.m_state, context_type::state_normal);
+  EXPECT_EQ(protocol->get_block_queue().get_usage().filled_spans, 0u);
+  check_not_dropped();
+}
+
+TEST_F(early_block_test, removed_span_does_not_penalize_pending_chain_request)
+{
+  core.early_blocks[ids[2]] = time(NULL) + 1000;
+  core.span_size = 1;
+  start_sync(peer);
+  send_chain(peer);
+  core.span_size = 2;
+  start_sync(other_peer);
+  const auto chain = ids;
+  ids.pop_back();
+  send_chain(other_peer);
+  ids = chain;
+  core.on_block = [this] { send_blocks(other_peer); };
+  send_blocks(peer);
+  ASSERT_EQ(other_peer.m_last_known_hash, ids[3]);
+  ASSERT_EQ(other_peer.m_expect_response, int{cryptonote::NOTIFY_RESPONSE_CHAIN_ENTRY::ID});
+
+  cryptonote::NOTIFY_RESPONSE_CHAIN_ENTRY::request request{};
+  request.start_height = 3;
+  request.total_height = ids.size();
+  request.m_block_ids = {ids[3], ids[4]};
+  notify<cryptonote::NOTIFY_RESPONSE_CHAIN_ENTRY>(request, other_peer);
+  ASSERT_EQ(last_request(), int{cryptonote::NOTIFY_REQUEST_CHAIN::ID});
+  send_chain(other_peer);
+  EXPECT_EQ(other_peer.m_state, context_type::state_normal);
+  check_not_dropped();
+}
+
+TEST_F(early_block_test, invalid_block_is_penalized)
+{
+  core.invalid_block = ids[1];
+  start_sync(peer);
+  send_chain(peer);
+  send_blocks(peer);
+  EXPECT_NE(endpoint.dropped, 0u);
+  EXPECT_NE(endpoint.fail_score, 0u);
+}
+
 TEST_F(tx_relay_protocol_test, inventory_before_handshake_is_ignored)
 {
   cryptonote::NOTIFY_TX_POOL_HASH::request inventory{};

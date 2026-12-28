@@ -193,6 +193,15 @@ namespace cryptonote
     bool request_txpool_complement(cryptonote_connection_context &context);
     void hit_score(cryptonote_connection_context &context, int32_t score);
     void calculate_block_queue_limit(double blocks_per_second);
+    struct early_block
+    {
+      uint64_t height;
+      uint64_t retry_time;
+      boost::uuids::uuid connection_id;
+    };
+    void add_early_block(const crypto::hash &hash, const early_block &block);
+    bool is_early_block(const crypto::hash &hash, const boost::uuids::uuid &connection_id);
+    void retry_early_blocks();
 
     t_core& m_core;
 
@@ -237,6 +246,10 @@ namespace cryptonote
     boost::circular_buffer<size_t> m_avg_buffer = boost::circular_buffer<size_t>(10);
 
     boost::mutex m_bad_peer_check_lock;
+
+    // blocks with valid PoW which are still too far in the future
+    std::unordered_map<crypto::hash, early_block> m_early_blocks;
+    boost::mutex m_early_blocks_lock;
 
     template<class t_parameter>
       bool post_notify(typename t_parameter::request& arg, cryptonote_connection_context& context)

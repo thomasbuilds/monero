@@ -1571,8 +1571,7 @@ namespace cryptonote
      * @brief checks a block's timestamp
      *
      * If the block is not more recent than the median of the recent
-     * timestamps passed here, it is considered invalid. If the block is too
-     * recent, according to the local system clock, it is considered invalid.
+     * timestamps passed here, it is considered invalid.
      *
      * @param[inout] timestamps a list of the most recent timestamps to check against
      * @param b the block to be checked
@@ -1582,6 +1581,19 @@ namespace cryptonote
      */
     static bool check_block_timestamp(std::vector<uint64_t>& timestamps, const block& b,
       uint64_t* median_ts_out = nullptr);
+
+    /**
+     * @brief checks that a block is not too recent, according to the local system clock
+     *
+     * A block which is too recent becomes valid later, so its sender is not
+     * penalized. Its proof of work must be checked before calling this.
+     *
+     * @param b the block to be checked
+     * @param[out] bvc on failure, m_verifivation_failed and m_retry_time are set
+     *
+     * @return true if the block is not too recent, otherwise false
+     */
+    static bool check_block_future_time_limit(const block& b, block_verification_context& bvc);
 
     /**
      * @brief finish an alternate chain's timestamp window from the main chain

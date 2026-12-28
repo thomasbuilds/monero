@@ -86,6 +86,7 @@
 #define DROP_ON_SYNC_WEDGE_THRESHOLD (30 * 1000000000ull) // nanoseconds
 #define LAST_ACTIVITY_STALL_THRESHOLD (2.0f) // seconds
 #define DROP_PEERS_ON_SCORE -2
+#define MAX_EARLY_BLOCKS 256
 
 namespace cryptonote
 {
@@ -651,6 +652,12 @@ namespace cryptonote
     MLOG_P2P_MESSAGE(context << "Received NOTIFY_NEW_FLUFFY_BLOCK " << new_block_hash << " (height "
       << new_block_height << ", " << arg.b.txs.size() << " txes, peer's height: " << peer_height << ")");
 
+    if (is_early_block(new_block_hash, context.m_connection_id))
+    {
+      LOG_DEBUG_CC(context, "Received block which is still too far in the future, ignored");
+      return 1;
+    }
+
     // Pause mining while verifying an unknown block to avoid wasted mining cycles.
     const bool pause_mining = !m_core.have_block(new_block_hash);
     if (pause_mining)
@@ -705,7 +712,11 @@ namespace cryptonote
     // handle result of attempted block add
     if (!handle_block_res || bvc.m_verifivation_failed)
     {
-      if (bvc.m_missing_txs)
+      if (bvc.m_retry_time)
+      {
+        add_early_block(new_block_hash, {new_block_height, bvc.m_retry_time, context.m_connection_id});
+      }
+      else if (bvc.m_missing_txs)
       {
         // Block verification failed b/c of missing transactions, so request fluffy block again with
         // missing transactions (including the ones newly discovered in this fluffy block). Note that
@@ -1663,6 +1674,7 @@ namespace cryptonote
 
           boost::unique_lock<boost::mutex> check_span_lock{m_check_span_queue_mutex, boost::defer_lock};
           bool stopped = false;
+          bool early = false;
           size_t blockidx = 0;
           epee::unique_scope_guard cleanup_on_exit = [this, &check_span_lock, &stopped, &context, &remove_span, &blockidx]() {
             // Grab the span queue check lock so that we make sure we finish writing the block to the db before checking
@@ -1727,6 +1739,12 @@ namespace cryptonote
               block_txs,
               false); // <--- process block
 
+            if (bvc.m_retry_time)
+            {
+              add_early_block(next->hashes[blockidx], {start_height + blockidx, bvc.m_retry_time, span_connection_id});
+              early = true;
+              break;
+            }
             if(bvc.m_verifivation_failed)
             {
               drop_connections(span_origin);
@@ -1783,7 +1801,7 @@ namespace cryptonote
 
           cleanup_on_exit.reset();
           const bool rejected = blockidx != blocks.size();
-          if (m_stopping || (rejected && span_origin.is_same_host(context.m_remote_address)))
+          if (m_stopping || (rejected && !early && span_origin.is_same_host(context.m_remote_address)))
             return 1;
           if (stopped)
           {
@@ -1900,6 +1918,7 @@ skip:
     m_standby_checker.do_call(boost::bind(&t_cryptonote_protocol_handler<t_core>::check_standby_peers, this));
     m_sync_search_checker.do_call(boost::bind(&t_cryptonote_protocol_handler<t_core>::update_sync_search, this));
     m_peer_tx_request_checker.do_call(boost::bind(&t_cryptonote_protocol_handler<t_core>::check_tx_request_queue, this));
+    retry_early_blocks();
     return m_core.on_idle();
   }
   //------------------------------------------------------------------------------------------------------------------------
@@ -3049,6 +3068,12 @@ page_done:
         // our outgoing chainlist only has proven blocks (i.e. downloaded)
         if (!have_block && m_block_queue.have_height(arg.m_block_ids[i]) != arg.start_height)
         {
+          if (context.m_last_known_hash != crypto::null_hash && arg.m_block_ids[i] == context.m_last_known_hash)
+          {
+            // the queued block we asked from was removed in the meantime
+            send_initial_chain_request(context);
+            return 1;
+          }
           LOG_ERROR_CCONTEXT("First block hash is unknown, dropping connection");
           drop_connection_with_score(context, 5, false);
           return LEVIN_ERROR_CONNECTION;
@@ -3094,7 +3119,16 @@ page_done:
           }
         }
         else
+        {
+          if (!expect_unknown && is_early_block(arg.m_block_ids[i], context.m_connection_id))
+          {
+            // this block and the ones after it can't be added yet
+            m_block_queue.flush_spans(context.m_connection_id, true);
+            context.set_state_normal();
+            return 1;
+          }
           expect_unknown = true;
+        }
       }
       context.m_expected_heights.push_back(arg.m_block_ids[i]);
       if (++added == n_use_blocks)
@@ -3323,6 +3357,78 @@ page_done:
       m_p2p->for_connection(id, [&](cryptonote_connection_context& context, nodetool::peerid_type peer_id, uint32_t f)->bool{
         // This _could be_ outside of strand, so careful on actions
         drop_connection(context, true, false);
+        return true;
+      });
+    }
+  }
+  //------------------------------------------------------------------------------------------------------------------------
+  template<class t_core>
+  void t_cryptonote_protocol_handler<t_core>::add_early_block(const crypto::hash &hash, const early_block &block)
+  {
+    const boost::unique_lock<boost::mutex> lock{m_early_blocks_lock};
+    if (m_early_blocks.size() >= MAX_EARLY_BLOCKS)
+      m_early_blocks.clear();
+    if (!m_early_blocks.emplace(hash, block).second)
+      return;
+
+    const uint64_t now = time(NULL);
+    MCWARNING("global", "Block " << hash << " is too far in the future, waiting "
+      << tools::get_human_readable_timespan(block.retry_time > now ? block.retry_time - now : 0)
+      << ". Check the system clock if this keeps happening.");
+  }
+  //------------------------------------------------------------------------------------------------------------------------
+  template<class t_core>
+  bool t_cryptonote_protocol_handler<t_core>::is_early_block(const crypto::hash &hash, const boost::uuids::uuid &connection_id)
+  {
+    const boost::unique_lock<boost::mutex> lock{m_early_blocks_lock};
+    const auto i = m_early_blocks.find(hash);
+    if (i == m_early_blocks.end() || (uint64_t)time(NULL) >= i->second.retry_time)
+      return false;
+    // the last peer which offered the block is the likeliest to be still connected
+    i->second.connection_id = connection_id;
+    return true;
+  }
+  //------------------------------------------------------------------------------------------------------------------------
+  template<class t_core>
+  void t_cryptonote_protocol_handler<t_core>::retry_early_blocks()
+  {
+    std::vector<std::pair<crypto::hash, early_block>> blocks;
+    {
+      const boost::unique_lock<boost::mutex> lock{m_early_blocks_lock};
+      const uint64_t now = time(NULL);
+      for (auto i = m_early_blocks.begin(); i != m_early_blocks.end(); )
+      {
+        if (now >= i->second.retry_time)
+        {
+          blocks.push_back(*i);
+          i = m_early_blocks.erase(i);
+        }
+        else
+          ++i;
+      }
+    }
+
+    for (const auto &block : blocks)
+    {
+      m_p2p->for_connection(block.second.connection_id, [&](cryptonote_connection_context& context, nodetool::peerid_type peer_id, uint32_t support_flags)->bool{
+        if (context.m_state != cryptonote_connection_context::state_normal)
+          return true;
+        if (is_synchronized() && context.m_remote_blockchain_height <= block.second.height + 1)
+        {
+          // the reply to a request for no transactions is the block itself
+          NOTIFY_REQUEST_FLUFFY_MISSING_TX::request req{};
+          req.block_hash = block.first;
+          req.current_blockchain_height = context.m_remote_blockchain_height;
+          MLOG_P2P_MESSAGE("-->>NOTIFY_REQUEST_FLUFFY_MISSING_TX: requesting block " << block.first << " again");
+          post_notify<NOTIFY_REQUEST_FLUFFY_MISSING_TX>(req, context);
+        }
+        else
+        {
+          // more than this block is missing, sync
+          context.m_new_stripe_notification = true;
+          ++context.m_callback_request_count;
+          m_p2p->request_callback(context);
+        }
         return true;
       });
     }

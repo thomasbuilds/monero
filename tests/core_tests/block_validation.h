@@ -99,9 +99,34 @@ struct gen_block_ts_in_past : public gen_block_verification_base<BLOCKCHAIN_TIME
   bool generate(std::vector<test_event_entry>& events) const;
 };
 
-struct gen_block_ts_in_future : public gen_block_verification_base<1>
+template<size_t early_block_idx>
+struct gen_block_ts_in_future_base : public gen_block_verification_base<early_block_idx>
+{
+  bool check_block_verification_context(const cryptonote::block_verification_context& bvc, size_t event_idx, const cryptonote::block& blk)
+  {
+    const bool early = early_block_idx == event_idx;
+    return bvc.m_verifivation_failed == early && !bvc.m_bad_pow
+      && bvc.m_retry_time == (early ? blk.timestamp - CRYPTONOTE_BLOCK_FUTURE_TIME_LIMIT : 0);
+  }
+};
+
+struct gen_block_ts_in_future : public gen_block_ts_in_future_base<1>
 {
   bool generate(std::vector<test_event_entry>& events) const;
+};
+
+struct gen_block_ts_in_future_alt_chain : public gen_block_ts_in_future_base<2>
+{
+  bool generate(std::vector<test_event_entry>& events) const;
+};
+
+struct gen_block_ts_in_future_invalid_nonce : public gen_block_verification_base<3>
+{
+  bool generate(std::vector<test_event_entry>& events) const;
+  bool check_block_verification_context(const cryptonote::block_verification_context& bvc, size_t event_idx, const cryptonote::block& /*blk*/)
+  {
+    return bvc.m_bad_pow == (3 == event_idx) && !bvc.m_retry_time;
+  }
 };
 
 struct gen_block_ts_alt_chain : public gen_block_accepted_base<2 * BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW + 3>

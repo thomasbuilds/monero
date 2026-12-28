@@ -142,6 +142,20 @@ bool gen_block_ts_in_future::generate(std::vector<test_event_entry>& events) con
   return true;
 }
 
+bool gen_block_ts_in_future_alt_chain::generate(std::vector<test_event_entry>& events) const
+{
+  BLOCK_VALIDATION_INIT_GENERATE();
+  MAKE_NEXT_BLOCK(events, blk_1, blk_0, miner_account);
+
+  block blk_1a;
+  generator.construct_block_manually(blk_1a, blk_0, miner_account, test_generator::bf_timestamp, 0, 0, time(NULL) + 60*60 + CRYPTONOTE_BLOCK_FUTURE_TIME_LIMIT);
+  events.push_back(blk_1a);
+
+  DO_CALLBACK(events, "check_block_purged");
+
+  return true;
+}
+
 bool gen_block_ts_alt_chain::generate(std::vector<test_event_entry>& events) const
 {
   BLOCK_VALIDATION_INIT_GENERATE();
@@ -194,7 +208,7 @@ bool gen_block_invalid_prev_id::check_block_verification_context(const cryptonot
     return !bvc.m_marked_as_orphaned && bvc.m_added_to_main_chain && !bvc.m_verifivation_failed;
 }
 
-bool gen_block_invalid_nonce::generate(std::vector<test_event_entry>& events) const
+static bool generate_invalid_nonce(std::vector<test_event_entry>& events, uint64_t timestamp)
 {
   BLOCK_VALIDATION_INIT_GENERATE();
 
@@ -207,7 +221,7 @@ bool gen_block_invalid_nonce::generate(std::vector<test_event_entry>& events) co
   difficulty_type diffic = next_difficulty(timestamps, commulative_difficulties,DIFFICULTY_TARGET_V1);
   assert(1 < diffic);
   const block& blk_last = boost::get<block>(events.back());
-  uint64_t timestamp = blk_last.timestamp;
+  timestamp = std::max(timestamp, blk_last.timestamp);
   block blk_3;
   do
   {
@@ -222,6 +236,16 @@ bool gen_block_invalid_nonce::generate(std::vector<test_event_entry>& events) co
   events.push_back(blk_3);
 
   return true;
+}
+
+bool gen_block_invalid_nonce::generate(std::vector<test_event_entry>& events) const
+{
+  return generate_invalid_nonce(events, 0);
+}
+
+bool gen_block_ts_in_future_invalid_nonce::generate(std::vector<test_event_entry>& events) const
+{
+  return generate_invalid_nonce(events, time(NULL) + 60*60 + CRYPTONOTE_BLOCK_FUTURE_TIME_LIMIT);
 }
 
 bool gen_block_no_miner_tx::generate(std::vector<test_event_entry>& events) const

@@ -1963,6 +1963,9 @@ bool Blockchain::handle_alternative_block(const block& b, const crypto::hash& id
       return false;
     }
 
+    if(!check_block_future_time_limit(b, bvc))
+      return false;
+
     // FIXME:
     // this brings up an interesting point: consider allowing to get block
     // difficulty both by height OR by hash, not just height.
@@ -3757,13 +3760,6 @@ bool Blockchain::check_block_timestamp(std::vector<uint64_t>& timestamps, const 
 
   LOG_PRINT_L3("Blockchain::" << __func__);
 
-  if(b.timestamp > (uint64_t)time(NULL) + CRYPTONOTE_BLOCK_FUTURE_TIME_LIMIT)
-  {
-    MERROR_VER("Timestamp of block with id: " << get_block_hash(b) << ", "
-      << b.timestamp << ", bigger than local time + 2 hours");
-    return false;
-  }
-
   // if not enough blocks, no proper median yet, return true
   if(timestamps.size() < BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW)
   {
@@ -3781,6 +3777,20 @@ bool Blockchain::check_block_timestamp(std::vector<uint64_t>& timestamps, const 
   }
 
   return true;
+}
+//------------------------------------------------------------------
+bool Blockchain::check_block_future_time_limit(const block& b, block_verification_context& bvc)
+{
+  LOG_PRINT_L3("Blockchain::" << __func__);
+
+  if(b.timestamp <= (uint64_t)time(NULL) + CRYPTONOTE_BLOCK_FUTURE_TIME_LIMIT)
+    return true;
+
+  MERROR_VER("Timestamp of block with id: " << get_block_hash(b) << ", "
+    << b.timestamp << ", bigger than local time + 2 hours");
+  bvc.m_verifivation_failed = true;
+  bvc.m_retry_time = b.timestamp - CRYPTONOTE_BLOCK_FUTURE_TIME_LIMIT;
+  return false;
 }
 //------------------------------------------------------------------
 // This function grabs the timestamps from the most recent <n> blocks,
@@ -3982,6 +3992,9 @@ leave:
     bvc.m_verifivation_failed = true;
     goto leave;
   }
+
+  if(!check_block_future_time_limit(bl, bvc))
+    goto leave;
 
   // verify all non-input consensus rules for txs inside the pool supplement (if not inside checkpoint zone)
 #if defined(PER_BLOCK_CHECKPOINT)
