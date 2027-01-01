@@ -127,6 +127,8 @@ bool PendingTransactionImpl::commit(const std::string &filename, bool overwrite)
           }
         }
 
+        for (const auto &ptx: m_pending_tx)
+            m_wallet.m_wallet->check_replaced_inputs(ptx);
         while (!m_pending_tx.empty()) {
             auto & ptx = m_pending_tx.back();
             m_wallet.m_wallet->commit_tx(ptx);

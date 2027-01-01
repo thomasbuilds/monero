@@ -2179,6 +2179,12 @@ bool wallet2::is_spent(size_t idx, bool strict) const
   return is_spent(td, strict);
 }
 //----------------------------------------------------------------------------------------------------
+bool wallet2::is_sent(const crypto::hash &txid) const
+{
+  const auto it = m_unconfirmed_txs.find(txid);
+  return it == m_unconfirmed_txs.end() ? m_confirmed_txs.count(txid) : it->second.m_state != unconfirmed_transfer_details::failed;
+}
+//----------------------------------------------------------------------------------------------------
 bool wallet2::is_pending_spend(const crypto::key_image &ki) const
 {
   return std::any_of(m_unconfirmed_txs.begin(), m_unconfirmed_txs.end(), [&ki](const auto &utx) {
@@ -8212,10 +8218,24 @@ crypto::hash wallet2::get_payment_id(const pending_tx &ptx) const
 }
 
 //----------------------------------------------------------------------------------------------------
+void wallet2::check_replaced_inputs(const pending_tx &ptx) const
+{
+  for (size_t idx: ptx.selected_transfers)
+  {
+    if (idx >= m_transfers.size() || m_transfers[idx].m_replaced.empty() || is_sent(get_transaction_hash(ptx.tx)))
+      continue;
+    THROW_WALLET_EXCEPTION_IF(std::none_of(ptx.construction_data.sources.begin(), ptx.construction_data.sources.end(),
+        [&](const cryptonote::tx_source_entry &source){ return source.outputs.at(source.real_output).first == m_transfers[idx].m_global_output_index; }),
+        error::wallet_internal_error, "An input of this transaction was replaced by a larger output, recreate the transaction");
+  }
+}
+//----------------------------------------------------------------------------------------------------
 // take a pending tx and actually send it to the daemon
 void wallet2::commit_tx(pending_tx& ptx)
 {
   using namespace cryptonote;
+
+  check_replaced_inputs(ptx);
 
   // Record the rings before relaying so a rebuild after a failed submission can reuse them.
   // The transaction may have been built elsewhere, so only record rings of this wallet's
@@ -8316,6 +8336,8 @@ void wallet2::commit_tx(pending_tx& ptx)
 
 void wallet2::commit_tx(std::vector<pending_tx>& ptx_vector)
 {
+  for (const auto &ptx: ptx_vector)
+    check_replaced_inputs(ptx);
   for (auto & ptx : ptx_vector)
   {
     commit_tx(ptx);
@@ -9962,6 +9984,15 @@ void wallet2::get_outs(std::vector<std::vector<tools::wallet2::get_outs_entry>> 
         for (size_t i = 0; i < ring_key_images.size(); ++i)
           if (!all_outs[i].empty())
             existing_rings[ring_key_images[i]] = std::move(all_outs[i]);
+
+        // the ring of an output that was replaced since then can't be reused
+        for (size_t idx: selected_transfers)
+        {
+          const transfer_details &td = m_transfers[idx];
+          const auto it = existing_rings.find(td.m_key_image);
+          if (!td.m_replaced.empty() && it != existing_rings.end() && std::find(it->second.begin(), it->second.end(), td.m_global_output_index) == it->second.end())
+            existing_rings.erase(it);
+        }
       }
     }
 

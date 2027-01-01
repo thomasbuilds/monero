@@ -212,9 +212,9 @@ public:
         return !transfer.m_replaced.empty();
     }
 
-    static void add_pending_spend(tools::wallet2 &wallet, const size_t index)
+    static void add_pending_spend(tools::wallet2 &wallet, const size_t index, const crypto::hash &txid = crypto::null_hash)
     {
-        auto &tx = wallet.m_unconfirmed_txs[crypto::null_hash];
+        auto &tx = wallet.m_unconfirmed_txs[txid];
         tx.m_state = tools::wallet2::unconfirmed_transfer_details::pending;
         tx.m_rings.push_back({wallet.m_transfers.at(index).m_key_image, {}});
         wallet.set_spent(index, 0);
@@ -695,6 +695,36 @@ TEST(wallet_storage, duplicate_output_multisig_import)
     for (uint64_t height = wallet.get_blockchain_current_height(); height <= txs.size(); ++height)
         wallet_accessor_test::receive(wallet, txs[height - 1], height);
     EXPECT_EQ(0, wallet.balance_all(false));
+}
+
+TEST(wallet_storage, duplicate_output_rejects_replaced_input)
+{
+    tools::wallet2 wallet(cryptonote::MAINNET, 1, true);
+    generate_offline(wallet);
+    const auto original = make_receive_tx(wallet.get_address(), 5);
+    wallet_accessor_test::receive(wallet, original, 1);
+    const auto make_pending_tx = [&wallet]() {
+        tools::wallet2::pending_tx ptx{};
+        cryptonote::tx_source_entry source{};
+        source.push_output(wallet.get_transfer_details(0).m_global_output_index, wallet_accessor_test::get_public_key(wallet, 0), 0);
+        ptx.construction_data.sources.push_back(source);
+        ptx.selected_transfers.push_back(0);
+        return ptx;
+    };
+    auto stale = make_pending_tx();
+    EXPECT_THROW(wallet.commit_tx(stale), tools::error::no_connection_to_daemon);
+    wallet_accessor_test::receive(wallet, make_duplicate_tx(original, 20), 2);
+    EXPECT_THROW(wallet.commit_tx(stale), tools::error::wallet_internal_error);
+    auto current = make_pending_tx();
+    EXPECT_THROW(wallet.commit_tx(current), tools::error::no_connection_to_daemon);
+    // nothing is sent if one of several txs is stale
+    std::vector<tools::wallet2::pending_tx> both{current, stale};
+    EXPECT_THROW(wallet.commit_tx(both), tools::error::wallet_internal_error);
+    // a payment of the larger output doesn't change that, but a tx that was sent before can be sent again
+    wallet_accessor_test::add_pending_spend(wallet, 0);
+    EXPECT_THROW(wallet.commit_tx(stale), tools::error::wallet_internal_error);
+    wallet_accessor_test::add_pending_spend(wallet, 0, cryptonote::get_transaction_hash(stale.tx));
+    EXPECT_THROW(wallet.commit_tx(stale), tools::error::no_connection_to_daemon);
 }
 
 TEST(wallet_storage, store_to_file2file)
