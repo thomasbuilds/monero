@@ -170,7 +170,108 @@ public:
     {
         return wallet.m_transfers.at(index).get_public_key();
     }
+
+    static void receive(tools::wallet2 &wallet, const cryptonote::transaction &tx, const uint64_t height)
+    {
+        while (wallet.m_blockchain.size() <= height)
+            wallet.m_blockchain.push_back(crypto::null_hash);
+        wallet.m_has_ever_refreshed_from_node = true;
+        wallet.process_new_transaction(cryptonote::get_transaction_hash(tx), tx, std::vector<uint64_t>(tx.vout.size(), height),
+            height, 1, 0, tx.is_coinbase(), false, false, {});
+    }
+
+    static void reorg(tools::wallet2 &wallet, const uint64_t height)
+    {
+        wallet.handle_reorg(height);
+    }
+
+    static std::unordered_set<crypto::hash> detach(tools::wallet2 &wallet, const uint64_t height)
+    {
+        return wallet.detach_blockchain(height).detached_tx_hashes;
+    }
+
+    static void trim_hashchain(tools::wallet2 &wallet)
+    {
+        wallet.m_checkpoints.add_checkpoint(100, epee::string_tools::pod_to_hex(crypto::null_hash));
+        wallet.trim_hashchain();
+    }
+
+    static size_t count_tracked_outputs(const tools::wallet2 &wallet)
+    {
+        return wallet.create_output_tracker_cache()->size();
+    }
+
+    // an older version drops the replaced outputs but keeps the attribute
+    static bool reload_replaced_outputs(tools::wallet2 &wallet, const size_t index, const uint64_t global_output_index)
+    {
+        wallet.save_replaced_outputs();
+        auto &transfer = wallet.m_transfers.at(index);
+        transfer.m_replaced.clear();
+        transfer.m_global_output_index = global_output_index;
+        wallet.load_replaced_outputs();
+        return !transfer.m_replaced.empty();
+    }
+
+    static void add_pending_spend(tools::wallet2 &wallet, const size_t index)
+    {
+        auto &tx = wallet.m_unconfirmed_txs[crypto::null_hash];
+        tx.m_state = tools::wallet2::unconfirmed_transfer_details::pending;
+        tx.m_rings.push_back({wallet.m_transfers.at(index).m_key_image, {}});
+        wallet.set_spent(index, 0);
+    }
+
+    static void start_background_sync(tools::wallet2 &wallet)
+    {
+        wallet.start_background_sync();
+        wallet.m_background_sync_data.first_refresh_done = true;
+    }
 };
+
+static cryptonote::transaction make_receive_tx(const cryptonote::account_public_address &address, const uint64_t amount)
+{
+    crypto::public_key tx_public_key, output_key;
+    crypto::secret_key tx_secret_key;
+    crypto::generate_keys(tx_public_key, tx_secret_key);
+    crypto::key_derivation derivation;
+    EXPECT_TRUE(crypto::generate_key_derivation(address.m_view_public_key, tx_secret_key, derivation));
+    EXPECT_TRUE(crypto::derive_public_key(derivation, 0, address.m_spend_public_key, output_key));
+    cryptonote::transaction tx;
+    tx.version = 1;
+    tx.vin.push_back(cryptonote::txin_gen{1});
+    tx.vout.push_back({amount, cryptonote::txout_to_key{output_key}});
+    cryptonote::add_tx_pub_key_to_extra(tx, tx_public_key);
+    return tx;
+}
+
+static cryptonote::transaction make_duplicate_tx(cryptonote::transaction tx, const uint64_t amount)
+{
+    tx.vout[0].amount = amount;
+    tx.invalidate_hashes();
+    return tx;
+}
+
+static cryptonote::transaction make_spend_tx(const crypto::key_image &key_image, const uint64_t amount)
+{
+    cryptonote::transaction tx;
+    tx.version = 1;
+    tx.vin.push_back(cryptonote::txin_to_key{amount, {1}, key_image});
+    tx.signatures.resize(1, std::vector<crypto::signature>(1));
+    return tx;
+}
+
+static void generate_offline(tools::wallet2 &wallet, const std::string &file = "")
+{
+    wallet.set_subaddress_lookahead(1, 1);
+    wallet.set_offline();
+    wallet.generate(file, "");
+}
+
+static void generate_view_only(tools::wallet2 &wallet, const tools::wallet2 &full)
+{
+    wallet.set_subaddress_lookahead(1, 1);
+    wallet.set_offline();
+    wallet.generate("", "", full.get_address(), full.get_account().get_keys().m_view_secret_key);
+}
 
 TEST(wallet_balance, batched_account_balances_match_individual_balances)
 {
@@ -381,6 +482,219 @@ TEST(wallet_balance, batched_subaddress_balances_match_individual_balances)
         EXPECT_EQ(expected_blocks, blocks_to_unlock);
         EXPECT_EQ(expected_time, time_to_unlock);
     }
+}
+
+TEST(wallet_storage, duplicate_output_restored_after_reorg)
+{
+    for (const bool reopen : {false, true})
+    {
+        SCOPED_TRACE(reopen);
+        const path dir = temp_directory_path() / unique_path("wallet-duplicate-output-%%%%-%%%%");
+        create_directories(dir);
+        epee::scope_guard cleanup{[&] { boost::system::error_code ec; remove_all(dir, ec); }};
+        auto wallet = std::make_unique<tools::wallet2>(cryptonote::MAINNET, 1, true);
+        generate_offline(*wallet, (dir / "wallet").string());
+        const auto original = make_receive_tx(wallet->get_address(), 5);
+        const auto unrelated = make_receive_tx(wallet->get_address(), 11);
+        wallet_accessor_test::receive(*wallet, original, 1);
+        const auto expected = wallet->get_transfer_details(0);
+        wallet_accessor_test::receive(*wallet, unrelated, 2);
+        wallet_accessor_test::receive(*wallet, make_duplicate_tx(original, 20), 3);
+        wallet_accessor_test::receive(*wallet, make_duplicate_tx(original, 40), 4);
+        ASSERT_EQ(51, wallet->balance_all(false));
+
+        if (reopen)
+        {
+            wallet->store();
+            wallet = std::make_unique<tools::wallet2>(cryptonote::MAINNET, 1, true);
+            wallet->set_offline();
+            wallet->load((dir / "wallet").string(), "");
+            ASSERT_EQ(51, wallet->balance_all(false));
+        }
+
+        EXPECT_EQ(4, wallet_accessor_test::count_tracked_outputs(*wallet));
+
+        wallet_accessor_test::reorg(*wallet, 4);
+        EXPECT_EQ(31, wallet->balance_all(false));
+        EXPECT_EQ(1, wallet_accessor_test::detach(*wallet, 3).count(cryptonote::get_transaction_hash(make_duplicate_tx(original, 20))));
+        EXPECT_EQ(16, wallet->balance_all(false));
+        ASSERT_EQ(2, wallet->get_num_transfer_details());
+        const auto &restored = wallet->get_transfer_details(0);
+        EXPECT_EQ(expected.m_txid, restored.m_txid);
+        EXPECT_EQ(expected.m_block_height, restored.m_block_height);
+        EXPECT_EQ(expected.m_global_output_index, restored.m_global_output_index);
+        EXPECT_EQ(expected.m_amount, restored.m_amount);
+        EXPECT_EQ(expected.m_key_image, restored.m_key_image);
+        EXPECT_EQ(cryptonote::get_transaction_hash(unrelated), wallet->get_transfer_details(1).m_txid);
+
+        wallet_accessor_test::receive(*wallet, make_duplicate_tx(original, 20), 3);
+        EXPECT_EQ(31, wallet->balance_all(false));
+        wallet_accessor_test::receive(*wallet, make_spend_tx(expected.m_key_image, 20), 4);
+        EXPECT_EQ(11, wallet->balance_all(false));
+        wallet_accessor_test::reorg(*wallet, 2);
+        EXPECT_EQ(5, wallet->balance_all(false));
+    }
+}
+
+TEST(wallet_storage, duplicate_output_during_background_sync)
+{
+    // the smaller output arrives before background sync, or both arrive during it and the smaller one is spent
+    for (const bool original_spent : {false, true})
+    {
+        SCOPED_TRACE(original_spent);
+        const path dir = temp_directory_path() / unique_path("wallet-duplicate-output-%%%%-%%%%");
+        create_directories(dir);
+        epee::scope_guard cleanup{[&] { boost::system::error_code ec; remove_all(dir, ec); }};
+        tools::wallet2 wallet(cryptonote::MAINNET, 1, true);
+        generate_offline(wallet, (dir / "wallet").string());
+        const auto original = make_receive_tx(wallet.get_address(), 5);
+        wallet_accessor_test::receive(wallet, original, 1);
+        const auto spend = make_spend_tx(wallet.get_transfer_details(0).m_key_image, 5);
+        if (original_spent)
+            wallet_accessor_test::reorg(wallet, 1);
+
+        wallet.setup_background_sync(tools::wallet2::BackgroundSyncReusePassword, "", boost::none);
+        wallet_accessor_test::start_background_sync(wallet);
+        if (original_spent)
+            wallet_accessor_test::receive(wallet, original, 1);
+        wallet_accessor_test::receive(wallet, make_receive_tx(wallet.get_address(), 11), 2);
+        wallet_accessor_test::receive(wallet, make_duplicate_tx(original, 20), 3);
+        if (original_spent)
+            wallet_accessor_test::receive(wallet, spend, 4);
+        wallet.stop_background_sync("");
+        EXPECT_EQ(original_spent ? 11 : 31, wallet.balance_all(false));
+    }
+}
+
+TEST(wallet_storage, duplicate_output_keeps_transfer_indices)
+{
+    tools::wallet2 full(cryptonote::MAINNET, 1, true), view_only(cryptonote::MAINNET, 1, true);
+    generate_offline(full);
+    generate_view_only(view_only, full);
+    const auto original = make_receive_tx(full.get_address(), 5);
+    const auto unrelated = make_receive_tx(full.get_address(), 11);
+    wallet_accessor_test::receive(full, original, 1);
+    const auto spend = make_spend_tx(full.get_transfer_details(0).m_key_image, 5);
+    wallet_accessor_test::receive(view_only, original, 1);
+    for (tools::wallet2 *wallet : {&full, &view_only})
+    {
+        wallet_accessor_test::receive(*wallet, spend, 2);
+        wallet_accessor_test::receive(*wallet, make_duplicate_tx(original, 20), 3);
+        wallet_accessor_test::receive(*wallet, unrelated, 4);
+    }
+
+    const auto key_images = full.export_key_images(true);
+    uint64_t spent, unspent;
+    ASSERT_NO_THROW(view_only.import_key_images(key_images.second, key_images.first, spent, unspent, false));
+    ASSERT_EQ(full.get_num_transfer_details(), view_only.get_num_transfer_details());
+    for (size_t i = 0; i < full.get_num_transfer_details(); ++i)
+    {
+        EXPECT_EQ(wallet_accessor_test::get_public_key(full, i), wallet_accessor_test::get_public_key(view_only, i));
+        EXPECT_EQ(full.get_transfer_details(i).m_key_image, view_only.get_transfer_details(i).m_key_image);
+    }
+}
+
+TEST(wallet_storage, duplicate_output_reaches_cold_wallet)
+{
+    tools::wallet2 cold(cryptonote::MAINNET, 1, true), hot(cryptonote::MAINNET, 1, true);
+    generate_offline(cold);
+    generate_view_only(hot, cold);
+    const auto exchange = [&]() {
+        cold.import_outputs(hot.export_outputs());
+        const auto key_images = cold.export_key_images();
+        uint64_t spent, unspent;
+        hot.import_key_images(key_images.second, key_images.first, spent, unspent, false);
+    };
+    const auto original = make_receive_tx(hot.get_address(), 5);
+    wallet_accessor_test::receive(hot, original, 1);
+    wallet_accessor_test::receive(hot, make_receive_tx(hot.get_address(), 11), 2);
+    exchange();
+    ASSERT_EQ(16, cold.balance_all(false));
+    wallet_accessor_test::receive(hot, make_duplicate_tx(original, 20), 3);
+    EXPECT_EQ(1, std::get<2>(hot.export_outputs()).size());
+    exchange();
+    EXPECT_EQ(31, cold.balance_all(false));
+    wallet_accessor_test::reorg(hot, 3);
+    exchange();
+    EXPECT_EQ(16, hot.balance_all(false));
+    EXPECT_EQ(16, cold.balance_all(false));
+
+    // the payment of another output can still fail
+    wallet_accessor_test::add_pending_spend(hot, 1);
+    wallet_accessor_test::receive(hot, make_duplicate_tx(original, 20), 3);
+    wallet_accessor_test::receive(hot, make_receive_tx(hot.get_address(), 7), 4);
+    exchange();
+    EXPECT_EQ(27, hot.balance_all(false));
+    EXPECT_EQ(38, cold.balance_all(false));
+}
+
+TEST(wallet_storage, duplicate_output_detached_during_pending_spend)
+{
+    tools::wallet2 wallet(cryptonote::MAINNET, 1, true);
+    generate_offline(wallet);
+    const auto original = make_receive_tx(wallet.get_address(), 5);
+    const auto duplicate = make_duplicate_tx(original, 20);
+    wallet_accessor_test::receive(wallet, original, 1);
+    wallet_accessor_test::receive(wallet, duplicate, 2);
+    wallet_accessor_test::add_pending_spend(wallet, 0);
+    ASSERT_EQ(0, wallet.balance_all(false));
+    wallet_accessor_test::reorg(wallet, 2);
+    EXPECT_EQ(5, wallet.balance_all(false));
+    wallet_accessor_test::receive(wallet, duplicate, 3);
+    EXPECT_EQ(20, wallet.balance_all(false));
+}
+
+TEST(wallet_storage, duplicate_output_after_older_version)
+{
+    tools::wallet2 wallet(cryptonote::MAINNET, 1, true);
+    generate_offline(wallet);
+    const auto original = make_receive_tx(wallet.get_address(), 5);
+    wallet_accessor_test::receive(wallet, original, 1);
+    wallet_accessor_test::receive(wallet, make_duplicate_tx(original, 20), 3);
+    EXPECT_TRUE(wallet_accessor_test::reload_replaced_outputs(wallet, 0, 3));
+    // it moved, so there was a reorg and the smaller output may be gone
+    EXPECT_FALSE(wallet_accessor_test::reload_replaced_outputs(wallet, 0, 4));
+}
+
+TEST(wallet_storage, duplicate_output_multisig_import)
+{
+    std::vector<std::unique_ptr<tools::wallet2>> wallets;
+    std::vector<std::string> messages, next;
+    for (size_t i = 0; i < 2; ++i)
+    {
+        wallets.push_back(std::make_unique<tools::wallet2>(cryptonote::MAINNET, 1, true));
+        wallets[i]->enable_multisig(true);
+        generate_offline(*wallets[i]);
+        messages.push_back(wallets[i]->get_multisig_first_kex_msg());
+    }
+    for (const auto &wallet : wallets)
+        next.push_back(wallet->make_multisig("", messages, 2));
+    while (!wallets[0]->get_multisig_status().is_ready)
+    {
+        messages = next;
+        for (size_t i = 0; i < 2; ++i)
+            next[i] = wallets[i]->exchange_multisig_keys("", messages);
+    }
+
+    const auto original = make_receive_tx(wallets[0]->get_address(), 5);
+    for (const auto &wallet : wallets)
+        wallet_accessor_test::receive(*wallet, original, 1);
+    const auto info = wallets[0]->export_multisig();
+    wallets[0]->import_multisig({wallets[1]->export_multisig()}, false);
+    wallet_accessor_test::receive(*wallets[0], original, 1);
+    const std::vector<cryptonote::transaction> txs{original, make_spend_tx(wallets[0]->get_transfer_details(0).m_key_image, 5),
+        make_duplicate_tx(original, 20)};
+
+    // the second wallet only sees the spend once it has the key image
+    auto &wallet = *wallets[1];
+    wallet_accessor_test::receive(wallet, txs[1], 2);
+    wallet_accessor_test::receive(wallet, txs[2], 3);
+    EXPECT_EQ(20, wallet.balance_all(false));
+    wallet_accessor_test::trim_hashchain(wallet);
+    wallet.import_multisig({info}, false);
+    for (uint64_t height = wallet.get_blockchain_current_height(); height <= txs.size(); ++height)
+        wallet_accessor_test::receive(wallet, txs[height - 1], height);
+    EXPECT_EQ(0, wallet.balance_all(false));
 }
 
 TEST(wallet_storage, store_to_file2file)

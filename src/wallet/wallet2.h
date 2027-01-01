@@ -1178,7 +1178,11 @@ private:
       FIELD(m_subaddresses)
       FIELD(m_subaddress_labels)
       FIELD(m_additional_tx_keys)
+      if (typename Archive<W>::is_saving())
+        save_replaced_outputs();
       FIELD(m_attributes)
+      if (!typename Archive<W>::is_saving())
+        load_replaced_outputs();
       FIELD(m_account_tags)
       FIELD(m_ring_history_saved)
       FIELD(m_last_block_reward)
@@ -1482,7 +1486,7 @@ private:
      * led to a new wallet file version, but now new singular pieces of info may be added
      * without the need for a new version.
      *
-     * The first and so far only value stored as such an attribute is the description.
+     * The first value stored as such an attribute was the description.
      * It's stored under the standard key ATTRIBUTE_DESCRIPTION (see method set_description).
      *
      * The mechanism is open to all clients and allows them to use it for storing basically any
@@ -1491,6 +1495,7 @@ private:
      * proposed: <client name>.<value name>
      */
     const char* const ATTRIBUTE_DESCRIPTION = "wallet2.description";
+    const char* const ATTRIBUTE_REPLACED_OUTPUTS = "wallet2.replaced_outputs";
     void set_attribute(const std::string &key, const std::string &value);
     bool get_attribute(const std::string &key, std::string &value) const;
 
@@ -1598,6 +1603,8 @@ private:
     static bool has_output_export_magic(epee::span<const uint8_t> data);
     size_t import_outputs_from_archive(epee::span<const uint8_t> body);
     void trim_transfer_maps(size_t num_transfers);
+    void save_replaced_outputs();
+    void load_replaced_outputs();
     void process_new_transaction(const crypto::hash &txid, const cryptonote::transaction& tx, const std::vector<uint64_t> &o_indices, uint64_t height, uint8_t block_version, uint64_t ts, bool miner_tx, bool pool, bool double_spend_seen, const tx_cache_data &tx_cache_data, std::map<std::pair<uint64_t, uint64_t>, size_t> *output_tracker_cache = NULL, bool ignore_callbacks = false);
     bool should_skip_block(const cryptonote::block &b, uint64_t height) const;
     void process_new_blockchain_entry(const cryptonote::block& b, const cryptonote::block_complete_entry& bche, const parsed_block &parsed_block, const crypto::hash& bl_id, uint64_t height, const std::vector<tx_cache_data> &tx_cache_data, size_t tx_cache_data_offset, std::map<std::pair<uint64_t, uint64_t>, size_t> *output_tracker_cache = NULL);
@@ -1653,6 +1660,7 @@ private:
     void set_unspent(size_t idx);
     bool is_spent(const transfer_details &td, bool strict = true) const;
     bool is_spent(size_t idx, bool strict = true) const;
+    bool is_pending_spend(const crypto::key_image &ki) const;
     void get_outs(std::vector<std::vector<get_outs_entry>> &outs, const std::vector<size_t> &selected_transfers, size_t fake_outputs_count, bool rct, std::unordered_set<crypto::public_key> &valid_public_keys_cache);
     void get_outs(std::vector<std::vector<get_outs_entry>> &outs, const std::vector<size_t> &selected_transfers, size_t fake_outputs_count, std::vector<uint64_t> &rct_offsets, std::unordered_set<crypto::public_key> &valid_public_keys_cache);
     bool tx_add_fake_output(std::vector<std::vector<tools::wallet2::get_outs_entry>> &outs, uint64_t global_index, const crypto::public_key& tx_public_key, const rct::key& mask, uint64_t real_index, bool unlocked, std::unordered_set<crypto::public_key> &valid_public_keys_cache) const;

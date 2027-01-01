@@ -132,29 +132,36 @@ struct multisig_info
     std::vector<crypto::key_image> m_partial_key_images; // one per key the participant has
 };
 
-struct transfer_details
+struct received_output
 {
     uint64_t m_block_height;
     cryptonote::transaction_prefix m_tx;
     crypto::hash m_txid;
     uint64_t m_internal_output_index;
     uint64_t m_global_output_index;
-    bool m_spent;
-    bool m_frozen;
-    uint64_t m_spent_height;
-    crypto::key_image m_key_image; //TODO: key_image stored twice :(
     rct::key m_mask;
     uint64_t m_amount;
     bool m_rct;
-    bool m_key_image_known;
-    bool m_key_image_request; // view wallets: we want to request it; cold wallets: it was requested
     uint64_t m_pk_index;
     cryptonote::subaddress_index m_subaddr_index;
+};
+
+struct transfer_details : received_output
+{
+    bool m_spent;
+    bool m_frozen;
+    bool m_key_image_known;
+    bool m_key_image_request; // view wallets: we want to request it; cold wallets: it was requested
     bool m_key_image_partial;
+    uint64_t m_spent_height;
+    crypto::key_image m_key_image; //TODO: key_image stored twice :(
     std::vector<rct::key> m_multisig_k;
     std::vector<multisig_info> m_multisig_info; // one per other participant
     std::vector<std::pair<uint64_t, crypto::hash>> m_uses;
+    std::vector<received_output> m_replaced; // smaller outputs with the same public key, oldest first, saved by wallet2::save_replaced_outputs
 
+    // transfers are sorted by this, not by m_block_height
+    uint64_t first_block_height() const { return m_replaced.empty() ? m_block_height : m_replaced.front().m_block_height; }
     bool is_rct() const { return m_rct; }
     uint64_t amount() const { return m_amount; }
     const crypto::public_key get_public_key() const {

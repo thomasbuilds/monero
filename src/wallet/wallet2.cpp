@@ -2179,6 +2179,14 @@ bool wallet2::is_spent(size_t idx, bool strict) const
   return is_spent(td, strict);
 }
 //----------------------------------------------------------------------------------------------------
+bool wallet2::is_pending_spend(const crypto::key_image &ki) const
+{
+  return std::any_of(m_unconfirmed_txs.begin(), m_unconfirmed_txs.end(), [&ki](const auto &utx) {
+    return utx.second.m_state != unconfirmed_transfer_details::failed &&
+        std::any_of(utx.second.m_rings.begin(), utx.second.m_rings.end(), [&ki](const auto &ring){ return ring.first == ki; });
+  });
+}
+//----------------------------------------------------------------------------------------------------
 void wallet2::freeze(size_t idx)
 {
   CHECK_AND_ASSERT_THROW_MES(idx < m_transfers.size(), "Invalid transfer_details index");
@@ -2810,6 +2818,8 @@ void wallet2::process_new_transaction(const crypto::hash &txid, const cryptonote
           if (!pool)
           {
             transfer_details &td = m_transfers[kit->second];
+            td.m_replaced.push_back(td);
+            td.m_key_image_request = m_watch_only;
 	    td.m_block_height = height;
 	    td.m_internal_output_index = o;
 	    td.m_global_output_index = o_indices[o];
@@ -2968,7 +2978,8 @@ void wallet2::process_new_transaction(const crypto::hash &txid, const cryptonote
         if (amount != in_to_key.amount)
           continue;
         for (uint64_t offset: offsets)
-          if (offset == td.m_global_output_index)
+          if (offset == td.m_global_output_index || std::any_of(td.m_replaced.begin(), td.m_replaced.end(),
+              [offset](const wallet2_basic::received_output &o){ return o.m_global_output_index == offset; }))
           {
             if (m_track_uses)
               td.m_uses.push_back(std::make_pair(height, txid));
@@ -4302,6 +4313,8 @@ std::shared_ptr<std::map<std::pair<uint64_t, uint64_t>, size_t>> wallet2::create
   {
     const transfer_details &td = m_transfers[i];
     (*cache)[std::make_pair(td.is_rct() ? 0 : td.amount(), td.m_global_output_index)] = i;
+    for (const auto &o: td.m_replaced)
+      (*cache)[std::make_pair(o.m_rct ? 0 : o.m_amount, o.m_global_output_index)] = i;
   }
   return cache;
 }
@@ -4652,6 +4665,17 @@ wallet2::detached_blockchain_data wallet2::detach_blockchain(uint64_t height, st
   {
     while (!td.m_uses.empty() && td.m_uses.back().first >= height)
       td.m_uses.pop_back();
+
+    while (!td.m_replaced.empty() && td.m_block_height >= height)
+    {
+      // a pending tx spends the larger output
+      if (td.m_spent && is_pending_spend(td.m_key_image))
+        td.m_spent = false;
+      dbd.detached_tx_hashes.insert(td.m_txid);
+      static_cast<wallet2_basic::received_output&>(td) = td.m_replaced.back();
+      td.m_replaced.pop_back();
+      td.m_key_image_request = m_watch_only;
+    }
   }
 
   for (auto it = m_background_sync_data.txs.begin(); it != m_background_sync_data.txs.end(); )
@@ -6946,6 +6970,36 @@ void wallet2::trim_transfer_maps(size_t num_transfers)
   }
 }
 //----------------------------------------------------------------------------------------------------
+// Stored as an attribute so that older versions can open the wallet. They keep it as is, so it only counts if the larger output didn't move.
+void wallet2::save_replaced_outputs()
+{
+  std::unordered_map<crypto::public_key, std::pair<uint64_t, std::vector<wallet2_basic::received_output>>> replaced;
+  for (const transfer_details &td : m_transfers)
+    if (!td.m_replaced.empty())
+      replaced[td.get_public_key()] = {td.m_global_output_index, td.m_replaced};
+
+  if (replaced.empty())
+    m_attributes.erase(ATTRIBUTE_REPLACED_OUTPUTS);
+  else
+    THROW_WALLET_EXCEPTION_IF(!::serialization::dump_binary(replaced, m_attributes[ATTRIBUTE_REPLACED_OUTPUTS]),
+      error::wallet_internal_error, "Failed to serialize replaced outputs");
+}
+//----------------------------------------------------------------------------------------------------
+void wallet2::load_replaced_outputs()
+{
+  std::string blob;
+  std::unordered_map<crypto::public_key, std::pair<uint64_t, std::vector<wallet2_basic::received_output>>> replaced;
+  if (!get_attribute(ATTRIBUTE_REPLACED_OUTPUTS, blob) || !::serialization::parse_binary(blob, replaced))
+    return;
+
+  for (auto &r : replaced)
+  {
+    const auto it = m_pub_keys.find(r.first);
+    if (it != m_pub_keys.end() && it->second < m_transfers.size() && m_transfers[it->second].m_global_output_index == r.second.first)
+      m_transfers[it->second].m_replaced = std::move(r.second.second);
+  }
+}
+//----------------------------------------------------------------------------------------------------
 void wallet2::load_wallet_cache(const bool use_fs, const std::string& cache_buf)
 {
   boost::system::error_code e;
@@ -7155,8 +7209,8 @@ void wallet2::trim_hashchain()
   uint64_t height = m_checkpoints.get_max_height();
 
   for (const transfer_details &td: m_transfers)
-    if (td.m_block_height < height)
-      height = td.m_block_height;
+    if (td.first_block_height() < height)
+      height = td.first_block_height();
 
   if (!m_blockchain.empty() && m_blockchain.size() == m_blockchain.offset())
   {
@@ -14809,15 +14863,21 @@ std::tuple<uint64_t, uint64_t, std::vector<tools::wallet2::exported_transfer_det
   // !all: incremental, subject to count
   // for convenience, start/count are allowed to go past the valid range, then nothing is returned
 
-  size_t offset = 0;
+  size_t offset = 0, end = m_transfers.size();
+  const auto requested = [](const transfer_details &td){ return !td.m_key_image_known || td.m_key_image_request; };
   if (!all)
-    while (offset < m_transfers.size() && (m_transfers[offset].m_key_image_known && !m_transfers[offset].m_key_image_request))
+  {
+    while (offset < end && !requested(m_transfers[offset]))
       ++offset;
+    // a replaced output can be anywhere, the outputs after it didn't change
+    while (end > offset && !requested(m_transfers[end - 1]))
+      --end;
+  }
   else
     offset = std::min<size_t>(start, m_transfers.size());
 
-  outs.reserve(m_transfers.size() - offset);
-  for (size_t n = offset; n < m_transfers.size() && n - offset < count; ++n)
+  outs.reserve(end - offset);
+  for (size_t n = offset; n < end && n - offset < count; ++n)
   {
     const transfer_details &td = m_transfers[n];
 
@@ -14827,8 +14887,9 @@ std::tuple<uint64_t, uint64_t, std::vector<tools::wallet2::exported_transfer_det
     etd.m_internal_output_index = td.m_internal_output_index;
     etd.m_global_output_index = td.m_global_output_index;
     etd.m_flags.flags = 0;
-    etd.m_flags.m_spent = td.m_spent;
-    etd.m_flags.m_frozen = td.m_frozen;
+    // these can change back, and then the output isn't exported again
+    etd.m_flags.m_spent = td.m_spent && (all || !is_pending_spend(td.m_key_image));
+    etd.m_flags.m_frozen = td.m_frozen && (all || requested(td));
     etd.m_flags.m_rct = td.m_rct;
     etd.m_flags.m_key_image_known = td.m_key_image_known;
     etd.m_flags.m_key_image_request = td.m_key_image_request;
@@ -15616,8 +15677,10 @@ size_t wallet2::import_multisig(std::vector<cryptonote::blobdata> blobs, bool re
     const transfer_details &td = m_transfers[n];
     if (!td.m_key_image_partial)
       continue;
-    MINFO("Multisig info importing from block height " << td.m_block_height);
-    handle_reorg(td.m_block_height);
+    // the hash chain may start after the smaller output
+    const uint64_t height = std::max<uint64_t>(td.first_block_height(), std::min<uint64_t>(td.m_block_height, m_blockchain.offset() + 1));
+    MINFO("Multisig info importing from block height " << height);
+    handle_reorg(height);
     break;
   }
 
